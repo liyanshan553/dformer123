@@ -106,10 +106,54 @@ class EncoderDecoder(nn.Module):
         else:
             norm_cfg = dict(type="BN", requires_grad=True)
 
+        backbone_kwargs = dict(norm_cfg=norm_cfg)
+        if cfg.backbone.startswith("DFormer-"):
+            backbone_kwargs.update(
+                use_ccmr=getattr(cfg, "use_ccmr", False),
+                ccmr_stages=getattr(cfg, "ccmr_stages", (False, True, True, False)),
+                ccmr_cfg=getattr(
+                    cfg,
+                    "ccmr_cfg",
+                    dict(
+                        reduction=4,
+                        min_channels=16,
+                        use_consistency=True,
+                        use_conflict=True,
+                        use_coord_gate=True,
+                        bidirectional=True,
+                        use_residual=True,
+                    ),
+                ),
+                use_cdtm=getattr(cfg, "use_cdtm", False),
+                cdtm_stages=getattr(cfg, "cdtm_stages", (False, True, True, False)),
+                cdtm_cfg=getattr(
+                    cfg,
+                    "cdtm_cfg",
+                    dict(
+                        reduction=4,
+                        min_channels=8,
+                        use_conflict=True,
+                        use_depth_instability=True,
+                    ),
+                ),
+                use_hcrr=getattr(cfg, "use_hcrr", False),
+                hcrr_src_stages=getattr(cfg, "hcrr_src_stages", (1, 2)),
+                hcrr_cfg=getattr(
+                    cfg,
+                    "hcrr_cfg",
+                    dict(
+                        state_ch=16,
+                        route_depth=True,
+                        route_ccmr=True,
+                        use_sep_loss=False,
+                    ),
+                ),
+            )
+
         if cfg.drop_path_rate is not None:
-            self.backbone = backbone(drop_path_rate=cfg.drop_path_rate, norm_cfg=norm_cfg)
+            self.backbone = backbone(drop_path_rate=cfg.drop_path_rate, **backbone_kwargs)
         else:
-            self.backbone = backbone(drop_path_rate=0.1, norm_cfg=norm_cfg)
+            self.backbone = backbone(drop_path_rate=0.1, **backbone_kwargs)
 
         self.aux_head = None
 
@@ -250,5 +294,10 @@ class EncoderDecoder(nn.Module):
                 loss += (
                     self.aux_rate * self.criterion(aux_fm, label.long())[label.long() != self.cfg.background].mean()
                 )
+            if getattr(self.cfg, "use_hcrr", False):
+                sep_loss = getattr(self.backbone, "hcrr_sep_loss", None)
+                if sep_loss is None:
+                    sep_loss = out.new_zeros(())
+                loss = loss + getattr(self.cfg, "hcrr_sep_weight", 0.0) * sep_loss
             return loss
         return out

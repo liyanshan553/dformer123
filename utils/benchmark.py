@@ -1,6 +1,5 @@
 import argparse
 from models.builder import EncoderDecoder as segmodel
-import numpy as np
 import torch
 import torch.nn as nn
 from importlib import import_module
@@ -9,8 +8,10 @@ from thop import profile
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", help="train config file path")
+    parser.add_argument("--height", type=int, default=480, help="input image height")
+    parser.add_argument("--width", type=int, default=640, help="input image width")
     args = parser.parse_args()
-    # config network and criterion
+
     config = getattr(import_module(args.config), "C")
     criterion = nn.CrossEntropyLoss(reduction="mean", ignore_index=config.background)
     BatchNorm2d = nn.BatchNorm2d
@@ -18,7 +19,10 @@ if __name__ == "__main__":
     device = torch.device("cuda:0")
     model.eval()
     model.to(device)
-    dump_input = torch.ones(1, 3, 480, 640).to(device)
-    input_shape = (3, 480, 640)
-    flops, params = profile(model, inputs=(dump_input, dump_input))
-    print("the flops is {}G,the params is {}M".format(round(flops / (10**9), 2), round(params / (10**6), 2)))
+
+    rgb = torch.ones(1, 3, args.height, args.width).to(device)
+    depth = torch.ones(1, 1, args.height, args.width).to(device)
+
+    flops, params = profile(model, inputs=(rgb, depth))
+    print("Params: {:.2f}M".format(params / (10**6)))
+    print("FLOPs: {:.2f}G".format(flops / (10**9)))

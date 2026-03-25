@@ -71,8 +71,288 @@ class MLP(nn.Module):
         return x
 
 
+class RelationCoordGate(nn.Module):
+    def __init__(self, dim, reduction=4, min_channels=16, norm_cfg=dict(type="BN", requires_grad=True)):
+        super().__init__()
+        mid = max(min_channels, dim // reduction)
+        self.conv1 = nn.Conv2d(dim * 2, mid, 1, bias=False)
+        self.norm1 = build_norm_layer(norm_cfg, mid)[1]
+        self.act = nn.GELU()
+        self.conv_h = nn.Conv2d(mid, dim * 2, 1, bias=True)
+        self.conv_w = nn.Conv2d(mid, dim * 2, 1, bias=True)
+
+    def forward(self, x):
+        _, _, h, w = x.shape
+        x_h = x.mean(dim=3, keepdim=True)
+        x_w = x.mean(dim=2, keepdim=True).transpose(2, 3)
+        y = torch.cat([x_h, x_w], dim=2)
+        y = self.act(self.norm1(self.conv1(y)))
+        y_h, y_w = torch.split(y, [h, w], dim=2)
+        y_w = y_w.transpose(2, 3)
+        a = torch.sigmoid(self.conv_h(y_h) * self.conv_w(y_w))
+        g_r, g_d = torch.chunk(a, 2, dim=1)
+        return g_r, g_d
+
+
+class CCMRFuse(nn.Module):
+    def __init__(self, dim, reduction=4, min_channels=16, norm_cfg=dict(type="BN", requires_grad=True), **kwargs):
+        super().__init__()
+        self.use_consistency = kwargs.get("use_consistency", True)
+        self.use_conflict = kwargs.get("use_conflict", True)
+        self.use_coord_gate = kwargs.get("use_coord_gate", True)
+        self.bidirectional = kwargs.get("bidirectional", True)
+        self.use_residual = kwargs.get("use_residual", True)
+
+        if self.use_coord_gate:
+            self.rel_gate = RelationCoordGate(
+                dim,
+                reduction=reduction,
+                min_channels=min_channels,
+                norm_cfg=norm_cfg,
+            )
+            self.simple_gate = None
+        else:
+            self.rel_gate = None
+            self.simple_gate = nn.Conv2d(dim * 2, dim * 2, 1, bias=True)
+
+        self.phi_r = nn.Sequential(
+            nn.Conv2d(dim, dim, 1, bias=False),
+            build_norm_layer(norm_cfg, dim)[1],
+            nn.GELU(),
+            nn.Conv2d(dim, dim, 7, padding=3, groups=dim, bias=False),
+            build_norm_layer(norm_cfg, dim)[1],
+        )
+        self.phi_d = nn.Sequential(
+            nn.Conv2d(dim, dim, 1, bias=False),
+            build_norm_layer(norm_cfg, dim)[1],
+            nn.GELU(),
+            nn.Conv2d(dim, dim, 7, padding=3, groups=dim, bias=False),
+            build_norm_layer(norm_cfg, dim)[1],
+        )
+        self.psi = nn.Sequential(
+            nn.Conv2d(dim * 3, dim, 1, bias=False),
+            build_norm_layer(norm_cfg, dim)[1],
+            nn.GELU(),
+            nn.Conv2d(dim, dim, 1, bias=False),
+        )
+        self.alpha = nn.Parameter(torch.zeros(1))
+        self.beta = nn.Parameter(torch.zeros(1))
+        self.gamma = nn.Parameter(torch.zeros(1))
+        state_ch = kwargs.get("state_ch", 16)
+        self.trust_proj = nn.Conv2d(state_ch, dim, kernel_size=1, bias=True)
+        self.risk_proj = nn.Conv2d(state_ch, dim, kernel_size=1, bias=True)
+        self.beta_t = nn.Parameter(torch.zeros(1))
+        self.beta_r = nn.Parameter(torch.zeros(1))
+
+        nn.init.zeros_(self.trust_proj.weight)
+        nn.init.zeros_(self.trust_proj.bias)
+        nn.init.zeros_(self.risk_proj.weight)
+        nn.init.zeros_(self.risk_proj.bias)
+
+    def _relation_gate(self, x):
+        if self.rel_gate is not None:
+            return self.rel_gate(x)
+        g_r, g_d = torch.chunk(torch.sigmoid(self.simple_gate(x)), 2, dim=1)
+        return g_r, g_d
+
+    def forward(self, r, d, trust_bias=None, risk_bias=None):
+        r = r.permute(0, 3, 1, 2)
+        d = d.permute(0, 3, 1, 2)
+
+        c = r * d if self.use_consistency else torch.zeros_like(r)
+        u = torch.abs(r - d) if self.use_conflict else torch.zeros_like(r)
+        s = 0.5 * (r + d)
+
+        if trust_bias is not None:
+            tb = F.interpolate(trust_bias, size=c.shape[-2:], mode="bilinear", align_corners=False)
+            c = c * (1 + self.beta_t * torch.sigmoid(self.trust_proj(tb)))
+
+        if risk_bias is not None:
+            rb = F.interpolate(risk_bias, size=u.shape[-2:], mode="bilinear", align_corners=False)
+            u = u * (1 + self.beta_r * torch.sigmoid(self.risk_proj(rb)))
+
+        g_r, g_d = self._relation_gate(torch.cat([c, u], dim=1))
+        r_ = r + self.alpha * g_r * self.phi_d(d)
+        if self.bidirectional:
+            d_ = d + self.beta * g_d * self.phi_r(r)
+        else:
+            d_ = d
+
+        base = r_ * d_
+        if self.use_residual:
+            delta = self.psi(torch.cat([base, torch.abs(r_ - d_), s], dim=1))
+            out = base + self.gamma * delta
+        else:
+            out = base
+
+        return out.permute(0, 2, 3, 1)
+
+
+class CDTM(nn.Module):
+    def __init__(
+        self,
+        dim,
+        reduction=4,
+        min_channels=8,
+        norm_cfg=dict(type="BN", requires_grad=True),
+        use_conflict=True,
+        use_depth_instability=True,
+    ):
+        super().__init__()
+        mid = max(min_channels, dim // reduction)
+
+        self.use_conflict = use_conflict
+        self.use_depth_instability = use_depth_instability
+        self.depth_smooth = nn.Conv2d(dim, dim, 3, padding=1, groups=dim, bias=False)
+        self.gate_net = nn.Sequential(
+            nn.Conv2d(2, mid, 3, padding=1, bias=False),
+            build_norm_layer(norm_cfg, mid)[1],
+            nn.GELU(),
+            nn.Conv2d(mid, mid, 3, padding=1, groups=mid, bias=False),
+            build_norm_layer(norm_cfg, mid)[1],
+            nn.GELU(),
+            nn.Conv2d(mid, 1, 1, bias=True),
+        )
+        self.lambda_gate = nn.Parameter(torch.zeros(1))
+
+    def forward(self, r, d):
+        r = r.permute(0, 3, 1, 2)
+        d = d.permute(0, 3, 1, 2)
+
+        if self.use_conflict:
+            u_map = torch.abs(r - d).mean(dim=1, keepdim=True)
+        else:
+            u_map = torch.zeros_like(d[:, :1])
+
+        if self.use_depth_instability:
+            d_s = self.depth_smooth(d)
+            h_map = torch.abs(d - d_s).mean(dim=1, keepdim=True)
+        else:
+            h_map = torch.zeros_like(d[:, :1])
+
+        z = torch.cat([u_map, h_map], dim=1)
+        m = torch.sigmoid(self.gate_net(z))
+        scale = 1 + torch.tanh(self.lambda_gate) * (0.5 - m)
+        d = d * scale
+
+        return d.permute(0, 2, 3, 1)
+
+
+class HCRRLite(nn.Module):
+    def __init__(
+        self,
+        rgb_dim,
+        depth_dim,
+        target_depth_dim,
+        state_ch=16,
+        route_depth=True,
+        route_ccmr=True,
+        use_sep_loss=True,
+    ):
+        super().__init__()
+        self.state_ch = state_ch
+        self.route_depth_enabled = route_depth
+        self.route_ccmr_enabled = route_ccmr
+        self.use_sep_loss = use_sep_loss
+
+        self.rgb_proj = nn.Conv2d(rgb_dim, state_ch, kernel_size=1, bias=False)
+        self.depth_proj = nn.Conv2d(depth_dim, state_ch, kernel_size=1, bias=False)
+        self.depth_smooth = nn.Conv2d(state_ch, state_ch, kernel_size=3, padding=1, groups=state_ch, bias=False)
+
+        self.trust_head = nn.Sequential(
+            nn.Conv2d(state_ch * 3, state_ch, kernel_size=1, bias=False),
+            nn.BatchNorm2d(state_ch),
+            nn.GELU(),
+            nn.Conv2d(state_ch, state_ch, kernel_size=3, padding=1, bias=True),
+        )
+        self.risk_head = nn.Sequential(
+            nn.Conv2d(state_ch * 2, state_ch, kernel_size=1, bias=False),
+            nn.BatchNorm2d(state_ch),
+            nn.GELU(),
+            nn.Conv2d(state_ch, state_ch, kernel_size=3, padding=1, bias=True),
+        )
+
+        self.trust_down = nn.Conv2d(state_ch, state_ch, kernel_size=3, stride=2, padding=1, bias=False)
+        self.risk_down = nn.Conv2d(state_ch, state_ch, kernel_size=3, stride=2, padding=1, bias=False)
+        self.trust_gate = nn.Conv2d(state_ch * 2, 1, kernel_size=1, bias=True)
+        self.risk_gate = nn.Conv2d(state_ch * 2, 1, kernel_size=1, bias=True)
+
+        self.depth_trust_proj = nn.Conv2d(state_ch, target_depth_dim, kernel_size=1, bias=True)
+        self.depth_risk_proj = nn.Conv2d(state_ch, target_depth_dim, kernel_size=1, bias=True)
+        self.alpha_t = nn.Parameter(torch.zeros(1))
+        self.alpha_r = nn.Parameter(torch.zeros(1))
+
+        nn.init.zeros_(self.depth_trust_proj.weight)
+        nn.init.zeros_(self.depth_trust_proj.bias)
+        nn.init.zeros_(self.depth_risk_proj.weight)
+        nn.init.zeros_(self.depth_risk_proj.bias)
+
+    def _global_gate(self, gate_net, cur_state, prev_state):
+        pooled = F.adaptive_avg_pool2d(torch.cat([cur_state, prev_state], dim=1), output_size=1)
+        return torch.sigmoid(gate_net(pooled))
+
+    def update_state(self, rgb, depth, trust_prev=None, risk_prev=None):
+        r_hat = self.rgb_proj(rgb)
+        d_hat = self.depth_proj(depth)
+
+        c = r_hat * d_hat
+        u = torch.abs(r_hat - d_hat)
+        h = torch.abs(d_hat - self.depth_smooth(d_hat))
+
+        # Trust is modeled as high-consistency evidence with low conflict / low instability.
+        trust_in = torch.cat([c, 1 - torch.sigmoid(u), 1 - torch.sigmoid(h)], dim=1)
+        risk_in = torch.cat([u, h], dim=1)
+
+        trust_cur = self.trust_head(trust_in)
+        risk_cur = self.risk_head(risk_in)
+
+        if trust_prev is None or risk_prev is None:
+            trust = trust_cur
+            risk = risk_cur
+        else:
+            trust_prev = self.trust_down(trust_prev)
+            risk_prev = self.risk_down(risk_prev)
+
+            gate_t = self._global_gate(self.trust_gate, trust_cur, trust_prev)
+            gate_r = self._global_gate(self.risk_gate, risk_cur, risk_prev)
+            trust = gate_t * trust_prev + (1 - gate_t) * trust_cur
+            risk = gate_r * risk_prev + (1 - gate_r) * risk_cur
+
+        if self.use_sep_loss:
+            sep_loss = (torch.sigmoid(trust) * torch.sigmoid(risk)).mean()
+        else:
+            sep_loss = trust.new_zeros(())
+
+        return trust, risk, sep_loss
+
+    def route_depth(self, depth_next, trust, risk):
+        if (not self.route_depth_enabled) or trust is None or risk is None:
+            return depth_next
+
+        if trust.shape[-2:] != depth_next.shape[-2:]:
+            trust = F.interpolate(trust, size=depth_next.shape[-2:], mode="bilinear", align_corners=False)
+        if risk.shape[-2:] != depth_next.shape[-2:]:
+            risk = F.interpolate(risk, size=depth_next.shape[-2:], mode="bilinear", align_corners=False)
+
+        delta_t = self.depth_trust_proj(trust)
+        delta_r = self.depth_risk_proj(risk)
+        delta = self.alpha_t * torch.sigmoid(delta_t) - self.alpha_r * torch.sigmoid(delta_r)
+        return depth_next * (1 + delta)
+
+
 class attention(nn.Module):
-    def __init__(self, dim, num_head=8, window=7, norm_cfg=dict(type="SyncBN", requires_grad=True), drop_depth=False):
+    def __init__(
+        self,
+        dim,
+        num_head=8,
+        window=7,
+        norm_cfg=dict(type="SyncBN", requires_grad=True),
+        drop_depth=False,
+        use_ccmr=False,
+        ccmr_cfg=None,
+        use_cdtm=False,
+        cdtm_cfg=None,
+    ):
         super().__init__()
         self.num_head = num_head
         self.window = window
@@ -101,8 +381,33 @@ class attention(nn.Module):
         self.norm = LayerNorm(dim, eps=1e-6, data_format="channels_last")
         self.norm_e = LayerNorm(dim // 2, eps=1e-6, data_format="channels_last")
         self.drop_depth = drop_depth
+        ccmr_cfg = deepcopy(ccmr_cfg) if ccmr_cfg is not None else {}
+        cdtm_cfg = deepcopy(cdtm_cfg) if cdtm_cfg is not None else {}
+        self.use_ccmr = use_ccmr and (not drop_depth)
+        self.use_cdtm = use_cdtm and (not drop_depth)
+        if self.use_ccmr:
+            self.ccmr = CCMRFuse(
+                dim=dim // 2,
+                reduction=ccmr_cfg.get("reduction", 4),
+                min_channels=ccmr_cfg.get("min_channels", 16),
+                norm_cfg=norm_cfg,
+                use_consistency=ccmr_cfg.get("use_consistency", True),
+                use_conflict=ccmr_cfg.get("use_conflict", True),
+                use_coord_gate=ccmr_cfg.get("use_coord_gate", True),
+                bidirectional=ccmr_cfg.get("bidirectional", True),
+                use_residual=ccmr_cfg.get("use_residual", True),
+            )
+        if self.use_cdtm:
+            self.cdtm = CDTM(
+                dim=dim // 2,
+                reduction=cdtm_cfg.get("reduction", 4),
+                min_channels=cdtm_cfg.get("min_channels", 8),
+                norm_cfg=norm_cfg,
+                use_conflict=cdtm_cfg.get("use_conflict", True),
+                use_depth_instability=cdtm_cfg.get("use_depth_instability", True),
+            )
 
-    def forward(self, x, x_e):
+    def forward(self, x, x_e, trust_bias=None, risk_bias=None):
         B, H, W, C = x.size()
         x = self.norm(x)
         x_e = self.norm_e(x_e)
@@ -139,7 +444,12 @@ class attention(nn.Module):
             attn = F.interpolate(attn, (H, W), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
 
         x_e = self.e_back(self.e_conv(self.e_fore(x_e).permute(0, 3, 1, 2)).permute(0, 2, 3, 1))
-        cutted_x = cutted_x * x_e
+        if self.use_cdtm:
+            x_e = self.cdtm(cutted_x, x_e)
+        if self.use_ccmr:
+            cutted_x = self.ccmr(cutted_x, x_e, trust_bias=trust_bias, risk_bias=risk_bias)
+        else:
+            cutted_x = cutted_x * x_e
         x = q * a
 
         if self.window != 0:
@@ -166,6 +476,10 @@ class Block(nn.Module):
         window=7,
         dropout_layer=None,
         drop_depth=False,
+        use_ccmr=False,
+        ccmr_cfg=None,
+        use_cdtm=False,
+        cdtm_cfg=None,
     ):
         super().__init__()
 
@@ -173,7 +487,17 @@ class Block(nn.Module):
         layer_scale_init_value = 1e-6
         if block_index > last_block_index:
             window = 0
-        self.attn = attention(dim, num_head, window=window, norm_cfg=norm_cfg, drop_depth=drop_depth)
+        self.attn = attention(
+            dim,
+            num_head,
+            window=window,
+            norm_cfg=norm_cfg,
+            drop_depth=drop_depth,
+            use_ccmr=use_ccmr,
+            ccmr_cfg=ccmr_cfg,
+            use_cdtm=use_cdtm,
+            cdtm_cfg=cdtm_cfg,
+        )
         self.mlp = MLP(dim, mlp_ratio, norm_cfg=norm_cfg)
         self.dropout_layer = build_dropout(dropout_layer) if dropout_layer else torch.nn.Identity()
 
@@ -186,9 +510,9 @@ class Block(nn.Module):
             self.mlp_e2 = MLP(dim // 2, mlp_ratio)
         self.drop_depth = drop_depth
 
-    def forward(self, x, x_e):
+    def forward(self, x, x_e, trust_bias=None, risk_bias=None):
         res_x, res_e = x, x_e
-        x, x_e = self.attn(x, x_e)
+        x, x_e = self.attn(x, x_e, trust_bias=trust_bias, risk_bias=risk_bias)
 
         x = res_x + self.dropout_layer(self.layer_scale_1.unsqueeze(0).unsqueeze(0) * x)
 
@@ -213,6 +537,15 @@ class DFormer(BaseModule):
         num_heads=(2, 4, 10, 16),
         last_block=[50, 50, 50, 50],
         drop_path_rate=0.1,
+        use_ccmr=False,
+        ccmr_stages=(False, True, True, False),
+        ccmr_cfg=None,
+        use_cdtm=False,
+        cdtm_stages=(False, True, True, False),
+        cdtm_cfg=None,
+        use_hcrr=False,
+        hcrr_src_stages=(1, 2),
+        hcrr_cfg=None,
         init_cfg=None,
     ):
         super().__init__()
@@ -220,6 +553,24 @@ class DFormer(BaseModule):
         self.depths = depths
         self.init_cfg = init_cfg
         self.out_indices = out_indices
+        self.use_ccmr = use_ccmr
+        self.ccmr_stages = tuple(ccmr_stages)
+        if len(self.ccmr_stages) != len(depths):
+            raise ValueError("ccmr_stages length must match number of stages")
+        self.ccmr_cfg = deepcopy(ccmr_cfg) if ccmr_cfg is not None else {}
+        self.use_cdtm = use_cdtm
+        self.cdtm_stages = tuple(cdtm_stages)
+        if len(self.cdtm_stages) != len(depths):
+            raise ValueError("cdtm_stages length must match number of stages")
+        self.cdtm_cfg = deepcopy(cdtm_cfg) if cdtm_cfg is not None else {}
+        self.use_hcrr = use_hcrr
+        self.hcrr_src_stages = tuple(hcrr_src_stages)
+        self.hcrr_cfg = deepcopy(hcrr_cfg) if hcrr_cfg is not None else {}
+        if self.use_hcrr:
+            for stage_idx in self.hcrr_src_stages:
+                if stage_idx < 1 or stage_idx >= len(depths) - 1:
+                    raise ValueError("hcrr_src_stages must be selected from middle stages only")
+            self.ccmr_cfg.setdefault("state_ch", self.hcrr_cfg.get("state_ch", 16))
         self.downsample_layers = nn.ModuleList()
         stem = nn.Sequential(
             nn.Conv2d(3, dims[0] // 2, kernel_size=3, stride=2, padding=1),
@@ -256,9 +607,12 @@ class DFormer(BaseModule):
             self.downsample_layers_e.append(downsample_layer_e)
 
         self.stages = nn.ModuleList()
+        self.hcrr_modules = nn.ModuleDict()
         dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
         cur = 0
         for i in range(len(dims)):
+            stage_use_ccmr = self.use_ccmr and self.ccmr_stages[i]
+            stage_use_cdtm = self.use_cdtm and self.cdtm_stages[i]
             stage = nn.Sequential(
                 *[
                     Block(
@@ -272,12 +626,28 @@ class DFormer(BaseModule):
                         last_block_index=last_block[i],
                         mlp_ratio=mlp_ratios[i],
                         drop_depth=((i == 3) & (j == depths[i] - 1)),
+                        use_ccmr=stage_use_ccmr,
+                        ccmr_cfg=self.ccmr_cfg,
+                        use_cdtm=stage_use_cdtm,
+                        cdtm_cfg=self.cdtm_cfg,
                     )
                     for j in range(depths[i])
                 ]
             )
             self.stages.append(stage)
             cur += depths[i]
+
+        if self.use_hcrr:
+            for i in self.hcrr_src_stages:
+                self.hcrr_modules[str(i)] = HCRRLite(
+                    rgb_dim=dims[i],
+                    depth_dim=dims[i] // 2,
+                    target_depth_dim=dims[i + 1] // 2,
+                    state_ch=self.hcrr_cfg.get("state_ch", 16),
+                    route_depth=self.hcrr_cfg.get("route_depth", True),
+                    route_ccmr=self.hcrr_cfg.get("route_ccmr", True),
+                    use_sep_loss=self.hcrr_cfg.get("use_sep_loss", False),
+                )
 
         # for i in out_indices:
         #     layer = LayerNorm(dims[i], eps=1e-6, data_format="channels_first")
@@ -313,18 +683,40 @@ class DFormer(BaseModule):
 
         x_e = x_e[:, 0, :, :].unsqueeze(1)
 
+        trust_state = None
+        risk_state = None
+        self.hcrr_sep_loss = x.new_zeros(())
+        active_hcrr = 0
         outs = []
         for i in range(4):
             x = self.downsample_layers[i](x)
             x_e = self.downsample_layers_e[i](x_e)
 
+            if self.use_hcrr and (i in (2, 3)):
+                src_idx = i - 1
+                if str(src_idx) in self.hcrr_modules and trust_state is not None and risk_state is not None:
+                    x_e = self.hcrr_modules[str(src_idx)].route_depth(x_e, trust_state, risk_state)
+
             x = x.permute(0, 2, 3, 1)
             x_e = x_e.permute(0, 2, 3, 1)
+            route_ccmr = self.use_hcrr and self.hcrr_cfg.get("route_ccmr", True)
+            use_stage_bias = route_ccmr and (i in (2, 3)) and trust_state is not None and risk_state is not None
+            stage_trust = trust_state if use_stage_bias else None
+            stage_risk = risk_state if use_stage_bias else None
             for blk in self.stages[i]:
-                x, x_e = blk(x, x_e)
+                x, x_e = blk(x, x_e, trust_bias=stage_trust, risk_bias=stage_risk)
             x = x.permute(0, 3, 1, 2)
             x_e = x_e.permute(0, 3, 1, 2)
             outs.append(x)
+
+            if self.use_hcrr and (i in self.hcrr_src_stages):
+                trust_state, risk_state, sep_loss = self.hcrr_modules[str(i)].update_state(
+                    x, x_e, trust_state, risk_state
+                )
+                self.hcrr_sep_loss = self.hcrr_sep_loss + sep_loss
+                active_hcrr += 1
+        if active_hcrr > 0:
+            self.hcrr_sep_loss = self.hcrr_sep_loss / active_hcrr
         return outs, None
 
 

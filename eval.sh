@@ -1,13 +1,13 @@
-# CUDA_VISIBLE_DEVICES=0,1
+# CUDA_VISIBLE_DEVICES=0
 # config -> which model config
 # continue_fpath -> the trained pth path
-GPUS=8
+GPUS=1
 NNODES=1
 NODE_RANK=${NODE_RANK:-0}
 PORT=${PORT:-29158}
 MASTER_ADDR=${MASTER_ADDR:-"127.0.0.1"}
 
-export CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+export CUDA_VISIBLE_DEVICES="0"
 export TORCHDYNAMO_VERBOSE=1
 
 PYTHONPATH="$(dirname $0)/..":$PYTHONPATH \
